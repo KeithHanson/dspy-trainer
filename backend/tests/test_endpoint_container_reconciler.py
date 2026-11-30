@@ -149,6 +149,26 @@ class _Store:
         self._replace_intent(deployment_id, **changes)
         self.events.append((phase, deployment_id, reason))
 
+    async def fail_rollback_deployment(self, deployment_id, reason):
+        self._replace_intent(
+            deployment_id,
+            phase="failed",
+            target_build_id=None,
+            target_revision_id=None,
+            target_image_id=None,
+        )
+        self.events.append(("rollback_failed", deployment_id, reason))
+
+    async def fail_active_deployment(self, deployment_id, reason):
+        self._replace_intent(
+            deployment_id,
+            phase="failed",
+            target_build_id=None,
+            target_revision_id=None,
+            target_image_id=None,
+        )
+        self.events.append(("failed", deployment_id, reason))
+
     async def complete_deployment(self, deployment_id, *, rolled_back):
         intent = self._intent(deployment_id)
         changes = {
@@ -535,6 +555,7 @@ def test_partial_rollout_readiness_failure_restores_missing_old_slots():
         assert await reconciler.run_cycle() is True
         assert store.intents[0].phase == "rollback"
         assert any(event[0] == "rollback" for event in store.events)
+        assert failed_new not in docker.containers
         assert old_slot_1 in docker.containers
 
         assert await reconciler.run_cycle() is True
@@ -546,12 +567,6 @@ def test_partial_rollout_readiness_failure_restores_missing_old_slots():
         )
         store.registry[_ready(restored_slot_0).worker_id] = _ready(restored_slot_0)
         assert await reconciler.run_cycle() is True
-        assert failed_new in docker.containers
-        assert store.intents[0].phase == "ready"
-        assert await reconciler.run_cycle() is True
-        assert failed_new in docker.containers
-        assert await reconciler.run_cycle() is True
-        assert failed_new not in docker.containers
         assert store.intents[0].phase == "ready"
         assert store.intents[0].active_build_id == "build-old"
         assert any(
@@ -685,7 +700,7 @@ def test_wrong_deployment_or_generation_is_never_adopted():
     asyncio.run(scenario())
 
 
-def test_repeated_non_running_replacements_hit_original_rollout_deadline():
+def test_non_running_rollout_replacement_rolls_back_without_retry_loop():
     async def scenario():
         clock = _Clock()
         intent = replace(_intent(phase="rolling"), rollout_started_at=clock())
@@ -696,31 +711,123 @@ def test_repeated_non_running_replacements_hit_original_rollout_deadline():
         reconciler = _reconciler(store, docker, clock, readiness=5)
 
         assert await reconciler.run_cycle() is True
-        first = _new_container(docker)
-        docker.containers[docker.containers.index(first)] = replace(
-            first, state="exited"
+        replacement = _new_container(docker)
+        docker.containers[docker.containers.index(replacement)] = replace(
+            replacement, state="exited"
         )
-        assert await reconciler.run_cycle() is True
-        assert store.intents[0].phase == "rolling"
-
-        clock.advance(4)
-        assert await reconciler.run_cycle() is True
-        second = _new_container(docker)
-        docker.containers[docker.containers.index(second)] = replace(
-            second, state="exited"
-        )
-        clock.advance(1)
         assert await reconciler.run_cycle() is True
 
         assert store.intents[0].phase == "rollback"
+        assert replacement not in docker.containers
         assert old in docker.containers
-        assert sum(event[0] == "start" for event in docker.events) == 2
+        assert sum(event[0] == "start" for event in docker.events) == 1
         assert any(
-            event[0] == "rollback" and "repeatedly stopped" in event[2]
+            event[0] == "rollback" and "stopped before becoming ready" in event[2]
             for event in store.events
         )
 
     asyncio.run(scenario())
+
+
+def test_large_serial_rollout_uses_per_slot_readiness_budget():
+    async def scenario():
+        clock = _Clock()
+        intent = replace(
+            _intent(count=36, phase="rolling"),
+            rollout_started_at=clock() - timedelta(seconds=121),
+        )
+        store = _Store([intent])
+        docker = _Docker(clock)
+        for slot in range(35):
+            container = _container(
+                f"new-{slot}",
+                slot=slot,
+                build="build-new",
+                revision="revision-new",
+                image="sha256:new",
+                generation=2,
+            )
+            docker.containers.append(container)
+            store.registry[_ready(container).worker_id] = _ready(container)
+        reconciler = _reconciler(store, docker, clock, readiness=120)
+
+        assert await reconciler.run_cycle() is True
+        assert any(
+            event[0] == "start"
+            and event[2] == "endpoint-1"
+            and event[3] == 35
+            for event in docker.events
+        )
+        assert store.intents[0].phase == "rolling"
+        assert not any(event[0] == "rollback" for event in store.events)
+
+    asyncio.run(scenario())
+
+
+def test_stale_ready_container_is_replaced_from_heartbeat_state():
+    async def scenario():
+        clock = _Clock()
+        store = _Store([_intent(phase="ready")])
+        docker = _Docker(clock)
+        stale = _container("stale-0")
+        docker.containers.append(stale)
+        reconciler = _reconciler(store, docker, clock, readiness=5)
+
+        clock.advance(5)
+        assert await reconciler.run_cycle() is True
+        assert stale not in docker.containers
+        assert store.intents[0].phase == "ready"
+
+        assert await reconciler.run_cycle() is True
+        replacement = next(iter(docker.containers))
+        store.registry[_ready(replacement).worker_id] = _ready(replacement)
+        assert await reconciler.run_cycle() is False
+        assert store.intents[0].phase == "ready"
+        assert not any(event[0] in {"rollback", "failed"} for event in store.events)
+
+    asyncio.run(scenario())
+
+
+def test_failed_rollback_becomes_terminal_and_does_not_restart():
+    async def scenario():
+        clock = _Clock()
+        store = _Store([_intent(phase="rollback")])
+        docker = _Docker(clock)
+        rollback = _container("rollback-0")
+        docker.containers.append(rollback)
+        reconciler = _reconciler(store, docker, clock, readiness=5)
+
+        clock.advance(5)
+        assert await reconciler.run_cycle() is True
+        assert rollback not in docker.containers
+        assert store.intents[0].phase == "failed"
+        assert any(event[0] == "rollback_failed" for event in store.events)
+        assert await reconciler.run_cycle() is False
+        assert docker.containers == []
+
+    asyncio.run(scenario())
+
+
+def test_reconciliation_allows_one_action_per_endpoint_each_cycle():
+    async def scenario():
+        clock = _Clock()
+        first = _intent()
+        second = replace(
+            _intent(),
+            deployment_id="deployment-2",
+            endpoint_id="endpoint-2",
+        )
+        store = _Store([first, second])
+        docker = _Docker(clock)
+        reconciler = _reconciler(store, docker, clock)
+
+        assert await reconciler.run_cycle() is True
+        starts = [event for event in docker.events if event[0] == "start"]
+        assert {event[2] for event in starts} == {"endpoint-1", "endpoint-2"}
+        assert len(starts) == 2
+
+    asyncio.run(scenario())
+
 
 
 def test_invalid_launch_identity_is_removed_and_rolls_back():

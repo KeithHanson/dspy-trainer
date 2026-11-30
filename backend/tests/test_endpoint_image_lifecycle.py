@@ -420,6 +420,7 @@ class _FailedRolloutStateConnection:
             "failed_revision_id": None,
             "failed_module_import_id": None,
             "rollout_generation": 1,
+            "failure_reason": None,
         }
         self.ready_builds = [
             ("build-failed", "revision-failed", "module-new"),
@@ -466,6 +467,17 @@ class _FailedRolloutStateConnection:
             deployment["target_build_id"] = deployment["active_build_id"]
             deployment["target_revision_id"] = deployment["active_revision_id"]
             deployment["target_module_import_id"] = deployment["active_module_import_id"]
+            deployment["failure_reason"] = params[1]
+            return "UPDATE 1"
+        if normalized.startswith("update endpoint_deployments set phase = 'failed'"):
+            deployment = self.deployment
+            deployment["phase"] = "failed"
+            deployment["target_build_id"] = None
+            deployment["target_revision_id"] = None
+            deployment["target_module_import_id"] = None
+            deployment["failure_reason"] = (
+                f"{deployment['failure_reason']}; rollback failed: {params[1]}"
+            )
             return "UPDATE 1"
         if normalized.startswith("update endpoint_deployments set target_build_id = null"):
             self.deployment.update(
@@ -488,7 +500,17 @@ def test_failed_build_is_suppressed_across_cycles_and_store_restart_until_newer_
         assert connection.deployment["failed_build_id"] == "build-failed"
         assert connection.deployment["failed_revision_id"] == "revision-failed"
         assert connection.deployment["failed_module_import_id"] == "module-new"
-        await store.complete_deployment("deployment-1", rolled_back=True)
+        await store.fail_rollback_deployment("deployment-1", "old build also failed")
+        assert connection.deployment["phase"] == "failed"
+        assert connection.deployment["failed_build_id"] == "build-failed"
+        assert connection.deployment["failed_revision_id"] == "revision-failed"
+        assert connection.deployment["failed_module_import_id"] == "module-new"
+        assert connection.deployment["target_build_id"] is None
+        assert connection.deployment["failure_reason"] == (
+            "readiness failed; rollback failed: old build also failed"
+        )
+
+        connection.deployment["phase"] = "ready"
 
         assert await store.reconcile_deployment_targets() == 0
         restarted_store = _postgres_store(connection)

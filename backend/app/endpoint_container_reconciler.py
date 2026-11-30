@@ -243,6 +243,15 @@ class EndpointContainerStore(Protocol):
         self, deployment_id: str, reason: str
     ) -> None: ...
 
+    async def fail_rollback_deployment(
+        self, deployment_id: str, reason: str
+    ) -> None: ...
+
+    async def fail_active_deployment(
+        self, deployment_id: str, reason: str
+    ) -> None: ...
+
+
     async def complete_deployment(
         self, deployment_id: str, *, rolled_back: bool
     ) -> None: ...
@@ -393,6 +402,7 @@ class EndpointContainerReconciler:
                 )
 
         all_converged = True
+        acted_any = False
         for intent in intents:
             acted, converged = await self._reconcile_intent(
                 intent,
@@ -403,8 +413,10 @@ class EndpointContainerReconciler:
                 now=now,
             )
             all_converged = all_converged and converged
-            if acted:
-                return True
+            acted_any = acted_any or acted
+
+        if acted_any:
+            return True
 
         if await self._store.finalize_endpoint_deletions():
             return True
@@ -427,6 +439,9 @@ class EndpointContainerReconciler:
         network_id: str,
         now: datetime,
     ) -> tuple[bool, bool]:
+        if intent.phase == "failed":
+            return False, False
+
         artifact = intent.desired_artifact()
         if artifact is None:
             if intent.phase != "failed":
@@ -454,15 +469,6 @@ class EndpointContainerReconciler:
             ]
             target = self._choose_canonical(matching, registry)
             if target is None:
-                if self._rollout_timed_out(intent, now):
-                    reason = self._bounded_reason(
-                        f"endpoint {intent.endpoint_id} replacement attempts did not produce "
-                        f"a running container before the readiness timeout"
-                    )
-                    await self._store.fail_or_rollback_deployment(
-                        intent.deployment_id, reason
-                    )
-                    return True, False
                 try:
                     launched = await self._docker.start_container(
                         self._launch_spec(
@@ -478,9 +484,7 @@ class EndpointContainerReconciler:
                     reason = self._bounded_reason(
                         f"failed to start endpoint {intent.endpoint_id} slot {slot}: {exc}"
                     )
-                    await self._store.fail_or_rollback_deployment(
-                        intent.deployment_id, reason
-                    )
+                    await self._fail_replacement(intent, reason)
                     return True, False
                 identity = self._require_owned_identity(launched)
                 valid_launch = bool(
@@ -500,8 +504,8 @@ class EndpointContainerReconciler:
                     reason = "Docker returned a replacement container without the exact required identity"
                     if cleanup_error is not None:
                         reason += f"; cleanup failed: {cleanup_error}"
-                    await self._store.fail_or_rollback_deployment(
-                        intent.deployment_id, self._bounded_reason(reason)
+                    await self._fail_replacement(
+                        intent, self._bounded_reason(reason)
                     )
                     return True, False
                 await self._store.record_container_started(identity, launched, now=now)
@@ -512,33 +516,34 @@ class EndpointContainerReconciler:
             target_container, target_identity = target
             canonical_ids.add(target_container.container_id)
             if not target_container.running:
+                reason = self._bounded_reason(
+                    f"endpoint {intent.endpoint_id} slot {slot} replacement stopped before becoming ready"
+                )
                 logs = await self._docker.stop_remove_container(
                     target_container.container_id
                 )
+                record = records.get(target_container.container_id)
                 await self._store.record_container_removed(
                     target_container.container_id,
                     now=now,
                     timed_out=False,
-                    reason="replacement container was not running",
+                    reason=reason,
                     logs=logs,
                 )
-                if self._rollout_timed_out(intent, now):
-                    await self._store.fail_or_rollback_deployment(
-                        intent.deployment_id,
-                        self._bounded_reason(
-                            f"endpoint {intent.endpoint_id} replacement repeatedly stopped "
-                            "before the readiness timeout"
-                        ),
-                    )
+                if intent.is_rollout or (
+                    intent.phase == "ready"
+                    and record is not None
+                    and record.lifecycle == "starting"
+                ):
+                    await self._fail_replacement(intent, reason)
                 return True, False
 
             target_snapshot = registry.get(target_identity.worker_id)
             if target_snapshot is None or not target_snapshot.ready_for(
                 target_identity
             ):
-                started_at = self._container_started_at(
-                    target_container, records.get(target_container.container_id)
-                )
+                record = records.get(target_container.container_id)
+                started_at = self._container_started_at(target_container, record)
                 if (
                     now - started_at
                 ).total_seconds() >= self._readiness_timeout_seconds:
@@ -546,9 +551,22 @@ class EndpointContainerReconciler:
                         f"endpoint {intent.endpoint_id} slot {slot} replacement did not become ready "
                         f"for build {build_id} revision {revision_id} before the readiness timeout"
                     )
-                    await self._store.fail_or_rollback_deployment(
-                        intent.deployment_id, reason
+                    logs = await self._docker.stop_remove_container(
+                        target_container.container_id
                     )
+                    await self._store.record_container_removed(
+                        target_container.container_id,
+                        now=now,
+                        timed_out=True,
+                        reason=reason,
+                        logs=logs,
+                    )
+                    if intent.is_rollout or (
+                        intent.phase == "ready"
+                        and record is not None
+                        and record.lifecycle == "starting"
+                    ):
+                        await self._fail_replacement(intent, reason)
                     return True, False
                 return False, False
 
@@ -606,6 +624,23 @@ class EndpointContainerReconciler:
             return acted, False
 
         return False, True
+
+    async def _fail_replacement(
+        self, intent: DeploymentIntent, reason: str
+    ) -> None:
+        if intent.phase == "rollback":
+            await self._store.fail_rollback_deployment(
+                intent.deployment_id, reason
+            )
+        elif intent.phase == "ready":
+            await self._store.fail_active_deployment(
+                intent.deployment_id, reason
+            )
+        else:
+            await self._store.fail_or_rollback_deployment(
+                intent.deployment_id, reason
+            )
+
 
     async def _drain_and_remove(
         self,
@@ -773,13 +808,6 @@ class EndpointContainerReconciler:
             and identity.rollout_generation == intent.rollout_generation
         )
 
-    def _rollout_timed_out(self, intent: DeploymentIntent, now: datetime) -> bool:
-        return bool(
-            intent.phase in {"rolling", "draining"}
-            and intent.rollout_started_at is not None
-            and (now - intent.rollout_started_at).total_seconds()
-            >= self._readiness_timeout_seconds
-        )
 
     @staticmethod
     def _choose_canonical(
@@ -1224,9 +1252,61 @@ class PostgresEndpointContainerStore:
                 target_revision_id = active_revision_id,
                 target_module_import_id = active_module_import_id,
                 failure_reason = $2,
+                rollout_started_at = case when active_build_id is null then null else now() end,
                 deadline_at = null,
                 updated_at = now()
             where id = $1
+            """,
+            deployment_id,
+            _bounded_text(reason, MAX_FAILURE_REASON_CHARS),
+        )
+
+    async def fail_rollback_deployment(
+        self, deployment_id: str, reason: str
+    ) -> None:
+        conn = await self._conn()
+        await conn.execute(
+            f"""
+            update endpoint_deployments
+            set phase = 'failed',
+                target_build_id = null,
+                target_revision_id = null,
+                target_module_import_id = null,
+                failure_reason = left(
+                  case
+                    when failure_reason is null then 'rollback failed: ' || $2
+                    else failure_reason || '; rollback failed: ' || $2
+                  end,
+                  {MAX_FAILURE_REASON_CHARS}
+                ),
+                rollout_started_at = null,
+                deadline_at = null,
+                updated_at = now()
+            where id = $1 and phase = 'rollback'
+            """,
+            deployment_id,
+            _bounded_text(reason, MAX_FAILURE_REASON_CHARS),
+        )
+
+    async def fail_active_deployment(
+        self, deployment_id: str, reason: str
+    ) -> None:
+        conn = await self._conn()
+        await conn.execute(
+            """
+            update endpoint_deployments
+            set failed_build_id = active_build_id,
+                failed_revision_id = active_revision_id,
+                failed_module_import_id = active_module_import_id,
+                phase = 'failed',
+                target_build_id = null,
+                target_revision_id = null,
+                target_module_import_id = null,
+                failure_reason = $2,
+                rollout_started_at = null,
+                deadline_at = null,
+                updated_at = now()
+            where id = $1 and phase = 'ready'
             """,
             deployment_id,
             _bounded_text(reason, MAX_FAILURE_REASON_CHARS),
