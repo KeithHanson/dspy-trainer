@@ -24,6 +24,7 @@ from app.revision_images import MAX_BUILD_LOG_BYTES, MAX_FAILURE_REASON_CHARS
 IMAGE_SCHEMA_VERSION = "1"
 PLATFORM_OWNER = "dspy-trainer"
 MANAGED_IMAGE_KIND = "revision-image"
+UV_EXCLUDE_PATH = "/app/backend/uv-excludes.txt"
 BUNDLE_IMAGE_PATH = "/opt/dspy-bundle"
 PYTHON_MANIFEST_PATH = "/opt/dspy-trainer/python-manifest.txt"
 GENERATED_ENTRYPOINT_NAME = "dspy-trainer-endpoint-worker"
@@ -1072,6 +1073,7 @@ def _generated_dockerfile(
             f"RUN {json.dumps(['/bin/sh', '-eu', '-c', command], separators=(',', ':'))}"
         )
     if has_requirements:
+        lines.append(f"ENV UV_EXCLUDE={json.dumps(UV_EXCLUDE_PATH)}")
         lines.append(
             "RUN "
             + json.dumps(
@@ -1079,7 +1081,7 @@ def _generated_dockerfile(
                     "/bin/sh",
                     "-eu",
                     "-c",
-                    "python -m pip install --no-cache-dir -r requirements.txt",
+                    "uv pip install --system --no-cache -r requirements.txt",
                 ],
                 separators=(",", ":"),
             )

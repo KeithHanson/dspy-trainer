@@ -286,8 +286,8 @@ def test_context_is_deterministic_complete_and_excludes_secrets_by_default(
     assert dockerfile.index("apt-get update") < dockerfile.index(
         "apt-get install -y curl"
     )
-    assert dockerfile.index("apt-get install -y curl") < dockerfile.index("pip install")
-    assert dockerfile.index("pip install") < dockerfile.index("pip freeze --all")
+    assert dockerfile.index("apt-get install -y curl") < dockerfile.index("uv pip install")
+    assert dockerfile.index("uv pip install") < dockerfile.index("pip freeze --all")
     assert f"COPY bundle/ {BUNDLE_IMAGE_PATH}/" in dockerfile
     assert PYTHON_MANIFEST_PATH in dockerfile
     assert f'LABEL {LABEL_OWNER}="compose-project-a"' in dockerfile
@@ -382,7 +382,7 @@ def test_generated_dockerfile_skips_requirement_install_when_snapshot_has_no_req
     dockerfile = contents["Dockerfile"].decode("utf-8")
 
     assert "bundle/requirements.txt" not in infos
-    assert "python -m pip install --no-cache-dir -r requirements.txt" not in dockerfile
+    assert "uv pip install --system --no-cache -r requirements.txt" not in dockerfile
     assert "python -m pip freeze --all" in dockerfile
 
 

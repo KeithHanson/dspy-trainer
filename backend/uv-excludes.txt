@@ -1,0 +1,2 @@
+# DSPy imports orjson through the meteorjson compatibility extra instead.
+orjson

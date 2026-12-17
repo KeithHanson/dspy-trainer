@@ -23,9 +23,10 @@ python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 ## Run
 
 ```bash
-python -m venv .venv
+uv venv --python 3.11 .venv
 source .venv/bin/activate
-pip install -r backend/requirements.txt
+export UV_EXCLUDE="$PWD/backend/uv-excludes.txt"
+uv pip install -r backend/requirements.txt
 
 export DSPY_TRAINER_POSTGRES_DSN='postgresql://postgres:postgres@localhost:5432/dspy_trainer'
 uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000
